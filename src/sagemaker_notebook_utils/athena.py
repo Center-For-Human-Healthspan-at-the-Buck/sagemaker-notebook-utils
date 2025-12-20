@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Iterable, Optional
 
 import pandas as pd
@@ -20,7 +20,7 @@ class AthenaClient:
     - Avoid CTAS unless explicitly enabled (prevents Glue CreateTable permissions issues)
     """
     config: AthenaConfig
-    registry: TableRegistry = TableRegistry()
+    registry: TableRegistry = field(default_factory=TableRegistry)
 
     def _db_for_tier(self, tier: str) -> str:
         if tier not in self.config.databases:
@@ -63,7 +63,8 @@ class AthenaClient:
         Load data from a Glue/Athena table.
 
         Assumptions:
-        - If you pass release_id, the table has a column/partition named release_id (configurable via release_col).
+        - If you pass release_id, the table has a column/partition named release_id
+          (configurable via release_col).
         """
         resolved_tier, glue_table = self.registry.resolve(table, tier=tier)
         db = self._db_for_tier(resolved_tier)
