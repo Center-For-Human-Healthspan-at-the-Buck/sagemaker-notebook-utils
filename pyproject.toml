@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sagemaker-notebook-utils"
+version = "0.1.0"
+description = "Utilities for SageMaker notebooks: Athena/Glue helpers, data loading, and casting."
+readme = "README.md"
+requires-python = ">=3.10"
+authors = [{ name = "Healthspan Horizons" }]
+dependencies = [
+  "pandas>=2.0",
+  "awswrangler>=3.0",
+  "boto3>=1.28",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=7.0", "ruff>=0.4.0"]
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[project.urls]
+Repository = "https://github.com/git@github.com:Center-For-Human-Healthspan-at-the-Buck/sagemaker-notebook-utils"

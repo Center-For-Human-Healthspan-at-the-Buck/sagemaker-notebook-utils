@@ -1,0 +1,6 @@
+# sagemaker-notebook-utils
+
+Install from GitHub:
+
+```bash
+pip install "git+https://github.com/<your-org>/sagemaker-notebook-utils.git@v0.1.0"
