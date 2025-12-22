@@ -13,11 +13,6 @@ from .config import AthenaConfig, TableRegistry
 class AthenaClient:
     """
     Thin convenience wrapper around awswrangler Athena queries.
-
-    Goals:
-    - Make notebook usage dead simple: load(table=..., where=..., release_id=...)
-    - Keep it safe-by-default (LIMIT)
-    - Avoid CTAS unless explicitly enabled (prevents Glue CreateTable permissions issues)
     """
     config: AthenaConfig
     registry: TableRegistry = field(default_factory=TableRegistry)
@@ -34,9 +29,6 @@ class AthenaClient:
         *,
         ctas_approach: Optional[bool] = None,
     ) -> pd.DataFrame:
-        """
-        Run Athena SQL and return a DataFrame.
-        """
         if ctas_approach is None:
             ctas_approach = self.config.ctas_approach_default
 
@@ -53,18 +45,16 @@ class AthenaClient:
         *,
         tier: Optional[str] = None,
         release_id: Optional[str] = None,
+        domain: Optional[str] = None,
         where: Optional[str] = None,
         columns: Optional[Iterable[str]] = None,
-        limit: Optional[int] = 1000,
+        limit: Optional[int] = None,
         release_col: str = "release_id",
+        domain_col: str = "domain",
         ctas_approach: Optional[bool] = None,
     ) -> pd.DataFrame:
         """
-        Load data from a Glue/Athena table.
-
-        Assumptions:
-        - If you pass release_id, the table has a column/partition named release_id
-          (configurable via release_col).
+        Load data from a Glue/Athena table with optional partition filters.
         """
         resolved_tier, glue_table = self.registry.resolve(table, tier=tier)
         db = self._db_for_tier(resolved_tier)
@@ -74,6 +64,8 @@ class AthenaClient:
         filters = []
         if release_id:
             filters.append(f"{release_col} = '{release_id}'")
+        if domain:
+            filters.append(f"{domain_col} = '{domain}'")
         if where:
             filters.append(f"({where})")
 
@@ -81,28 +73,4 @@ class AthenaClient:
         limit_sql = f"LIMIT {int(limit)}" if limit is not None else ""
 
         sql = f"SELECT {sel} FROM {db}.{glue_table} {where_sql} {limit_sql}"
-        return self.query(sql, database=db, ctas_approach=ctas_approach)
-
-    def list_versions(
-        self,
-        table: str,
-        *,
-        tier: Optional[str] = None,
-        version_col: str = "release_id",
-        limit: int = 50,
-        ctas_approach: Optional[bool] = None,
-    ) -> pd.DataFrame:
-        """
-        List distinct snapshot/release versions for a table.
-        """
-        resolved_tier, glue_table = self.registry.resolve(table, tier=tier)
-        db = self._db_for_tier(resolved_tier)
-
-        sql = f"""
-        SELECT {version_col} AS version, COUNT(*) AS n
-        FROM {db}.{glue_table}
-        GROUP BY {version_col}
-        ORDER BY {version_col} DESC
-        LIMIT {int(limit)}
-        """
         return self.query(sql, database=db, ctas_approach=ctas_approach)
