@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Iterable, Optional, Sequence
+from typing import Iterable, Optional
 
 import pandas as pd
 
@@ -39,6 +39,40 @@ def _require(value: Optional[str], name: str) -> str:
     return str(value)
 
 
+def _tables_to_df(tables_obj) -> pd.DataFrame:
+    """
+    awswrangler has changed return types across versions.
+    Normalize anything into a DataFrame.
+
+    Handles:
+      - pandas.DataFrame
+      - generator/iterator/list of strings
+      - generator/iterator/list of dicts
+      - other iterables (best-effort string coercion)
+    """
+    if tables_obj is None:
+        return pd.DataFrame()
+
+    if isinstance(tables_obj, pd.DataFrame):
+        return tables_obj
+
+    try:
+        items = list(tables_obj)
+    except TypeError:
+        return pd.DataFrame()
+
+    if not items:
+        return pd.DataFrame()
+
+    if isinstance(items[0], str):
+        return pd.DataFrame({"Name": items})
+
+    if isinstance(items[0], dict):
+        return pd.DataFrame(items)
+
+    return pd.DataFrame({"Name": [str(x) for x in items]})
+
+
 def list_sources(
     client: AthenaClient,
     *,
@@ -58,12 +92,20 @@ def list_sources(
     # It's the most reliable way to discover "sources" without you maintaining a registry.
     import awswrangler as wr  # local import to keep module light if unused
 
-    tables = wr.catalog.get_tables(database=db)
-    # `tables` is a DataFrame with a "Table" column in most wr versions; fall back if needed.
+    tables_obj = wr.catalog.get_tables(database=db)
+    tables = _tables_to_df(tables_obj)
+
+    if tables.empty:
+        return pd.DataFrame({"source": []})
+
+    # `tables` is a DataFrame with a "Table" column in some wr versions,
+    # or "Name"/"TableName" in others.
     if "Table" in tables.columns:
         sources = tables["Table"].astype(str)
     elif "Name" in tables.columns:
         sources = tables["Name"].astype(str)
+    elif "TableName" in tables.columns:
+        sources = tables["TableName"].astype(str)
     else:
         # Worst-case: just return whatever first column is
         sources = tables.iloc[:, 0].astype(str)
