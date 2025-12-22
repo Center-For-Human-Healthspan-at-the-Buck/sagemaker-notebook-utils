@@ -1,21 +1,24 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Iterable, Optional
 
 import pandas as pd
 import awswrangler as wr
 
-from .config import AthenaConfig, TableRegistry
+from .config import AthenaConfig
 
 
 @dataclass
 class AthenaClient:
     """
     Thin convenience wrapper around awswrangler Athena queries.
+
+    This class should stay "dumb":
+    - It runs SQL against a tier database
+    - It does NOT know about (source, domain, release_id) semantics
     """
     config: AthenaConfig
-    registry: TableRegistry = field(default_factory=TableRegistry)
 
     def _db_for_tier(self, tier: str) -> str:
         if tier not in self.config.databases:
@@ -24,11 +27,14 @@ class AthenaClient:
 
     def query(
         self,
+        *,
         sql: str,
         database: str,
-        *,
         ctas_approach: Optional[bool] = None,
     ) -> pd.DataFrame:
+        """
+        Run Athena SQL and return a DataFrame.
+        """
         if ctas_approach is None:
             ctas_approach = self.config.ctas_approach_default
 
@@ -41,36 +47,51 @@ class AthenaClient:
 
     def load(
         self,
-        table: str,
         *,
-        tier: Optional[str] = None,
-        release_id: Optional[str] = None,
-        domain: Optional[str] = None,
+        table: str,
+        tier: str = "bronze",
         where: Optional[str] = None,
         columns: Optional[Iterable[str]] = None,
         limit: Optional[int] = None,
-        release_col: str = "release_id",
-        domain_col: str = "domain",
         ctas_approach: Optional[bool] = None,
     ) -> pd.DataFrame:
         """
-        Load data from a Glue/Athena table with optional partition filters.
-        """
-        resolved_tier, glue_table = self.registry.resolve(table, tier=tier)
-        db = self._db_for_tier(resolved_tier)
+        Load rows from an Athena/Glue table.
 
+        - `table` is the Glue table name (e.g., "scientific_wellness")
+        - `where` is a SQL predicate WITHOUT the 'WHERE' keyword
+        """
+        db = self._db_for_tier(tier)
         sel = ", ".join(columns) if columns else "*"
 
-        filters = []
-        if release_id:
-            filters.append(f"{release_col} = '{release_id}'")
-        if domain:
-            filters.append(f"{domain_col} = '{domain}'")
-        if where:
-            filters.append(f"({where})")
-
-        where_sql = f"WHERE {' AND '.join(filters)}" if filters else ""
+        where_sql = f"WHERE {where}" if where else ""
         limit_sql = f"LIMIT {int(limit)}" if limit is not None else ""
 
-        sql = f"SELECT {sel} FROM {db}.{glue_table} {where_sql} {limit_sql}"
-        return self.query(sql, database=db, ctas_approach=ctas_approach)
+        sql = f"SELECT {sel} FROM {db}.{table} {where_sql} {limit_sql}"
+        return self.query(sql=sql, database=db, ctas_approach=ctas_approach)
+
+    def list_versions(
+        self,
+        *,
+        table: str,
+        tier: str,
+        version_col: str = "release_id",
+        where: Optional[str] = None,
+        limit: int = 50,
+        ctas_approach: Optional[bool] = None,
+    ) -> pd.DataFrame:
+        """
+        List distinct versions (e.g., release_id) optionally filtered by `where`.
+        """
+        db = self._db_for_tier(tier)
+        where_sql = f"WHERE {where}" if where else ""
+
+        sql = f"""
+        SELECT {version_col} AS version, COUNT(*) AS n
+        FROM {db}.{table}
+        {where_sql}
+        GROUP BY {version_col}
+        ORDER BY {version_col} DESC
+        LIMIT {int(limit)}
+        """
+        return self.query(sql=sql, database=db, ctas_approach=ctas_approach)
