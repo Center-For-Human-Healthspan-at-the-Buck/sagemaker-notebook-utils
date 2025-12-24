@@ -12,12 +12,17 @@ from .athena import AthenaClient
 class DatasetSchema:
     """
     Assumes a single table per source, partitioned by:
-      - release_id (string)
-      - domain     (string)
+      - release_id (string) - FIRST partition key
+      - domain (string) - SECOND partition key
 
     Your Glue tables are named like:
       bronze db:  hh_dev_bronze
       table:      scientific_wellness   (== source)
+    
+    Schema is discovered automatically per partition from TSV headers.
+    Different domains can have different columns.
+    
+    Note: S3 structure is release_id/domain/ (not domain/release_id/)
     """
     release_col: str = "release_id"
     domain_col: str = "domain"
