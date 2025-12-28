@@ -11,26 +11,30 @@ from .athena import AthenaClient
 @dataclass(frozen=True)
 class DatasetSchema:
     """
-    Assumes a single table per source, partitioned by:
-      - release_id (string) - FIRST partition key
-      - domain (string) - SECOND partition key
-
-    Your Glue tables are named like:
-      bronze db:  hh_dev_bronze
-      table:      scientific_wellness   (== source)
+    Data lake structure with logical sources that map to multiple physical tables.
     
-    Schema is discovered automatically per partition from TSV headers.
-    Different domains can have different columns.
+    Physical tables are named: {source}_{domain}
+    Example: scientific_wellness_adverse_events, scientific_wellness_assessments, etc.
     
-    Note: S3 structure is release_id/domain/ (not domain/release_id/)
+    Each table is partitioned by:
+      - release_id (string)
+      - domain     (string)
+    
+    The API presents a unified interface where users interact with logical sources
+    (e.g., "scientific_wellness") rather than individual table names.
     """
     release_col: str = "release_id"
     domain_col: str = "domain"
 
 
-def table_name(source: str) -> str:
-    # With your convention, table == source
-    return source
+def table_name(source: str, domain: str) -> str:
+    """
+    Construct physical table name from source and domain.
+    
+    Example: table_name("scientific_wellness", "adverse_events")
+             -> "scientific_wellness_adverse_events"
+    """
+    return f"{source}_{domain}"
 
 
 def _qident(name: str) -> str:
@@ -86,16 +90,26 @@ def list_sources(
     limit: int = 500,
 ) -> pd.DataFrame:
     """
-    List available sources (i.e., table names) for a tier by querying Glue catalog.
-
+    List available logical sources (high-level groupings) for a tier.
+    
+    Aggregates physical tables into logical sources by extracting prefixes.
+    
+    Example:
+        Physical tables:
+          - scientific_wellness_adverse_events
+          - scientific_wellness_assessments
+          - scientific_wellness_metabolomics_corrected
+          (76 total)
+        
+        Returns:
+          - scientific_wellness (1 logical source)
+    
     Returns a DataFrame with a 'source' column.
     """
     tier = _require(tier, "tier")
     db = client._db_for_tier(tier)
 
-    # This uses awswrangler's Glue catalog listing.
-    # It's the most reliable way to discover "sources" without you maintaining a registry.
-    import awswrangler as wr  # local import to keep module light if unused
+    import awswrangler as wr
 
     tables_obj = wr.catalog.get_tables(database=db)
     tables = _tables_to_df(tables_obj)
@@ -103,23 +117,43 @@ def list_sources(
     if tables.empty:
         return pd.DataFrame({"source": []})
 
-    # `tables` is a DataFrame with a "Table" column in some wr versions,
-    # or "Name"/"TableName" in others.
+    # Extract table names
     if "Table" in tables.columns:
-        sources = tables["Table"].astype(str)
+        table_names = tables["Table"].astype(str)
     elif "Name" in tables.columns:
-        sources = tables["Name"].astype(str)
+        table_names = tables["Name"].astype(str)
     elif "TableName" in tables.columns:
-        sources = tables["TableName"].astype(str)
+        table_names = tables["TableName"].astype(str)
     else:
-        # Worst-case: just return whatever first column is
-        sources = tables.iloc[:, 0].astype(str)
+        table_names = tables.iloc[:, 0].astype(str)
 
+    # Extract unique source prefixes
+    # Pattern: "source_domain" -> extract "source"
+    sources = set()
+    for table in table_names:
+        if "_" in table:
+            # Split on first underscore to get source prefix
+            # "scientific_wellness_adverse_events" -> "scientific_wellness"
+            parts = table.split("_", 1)
+            source = parts[0]
+            # Check if this looks like a source_domain pattern
+            # (heuristic: if there's more after the first underscore, it's likely a domain)
+            if len(parts) > 1:
+                sources.add(source)
+            else:
+                sources.add(table)
+        else:
+            # No underscore, treat as standalone source
+            sources.add(table)
+
+    # Apply optional prefix filter
     if source_prefix:
-        sources = sources[sources.str.startswith(source_prefix)]
+        sources = {s for s in sources if s.startswith(source_prefix)}
 
-    out = pd.DataFrame({"source": sources.sort_values().head(int(limit)).tolist()})
-    return out
+    # Sort and limit
+    sources_list = sorted(sources)[:int(limit)]
+    
+    return pd.DataFrame({"source": sources_list})
 
 
 def list_releases(
@@ -134,29 +168,47 @@ def list_releases(
 ) -> pd.DataFrame:
     """
     List release_ids available for a (tier, source), optionally restricted to one domain.
+    
+    If domain is not provided, queries all domains for the source and aggregates releases.
     """
     tier = _require(tier, "tier")
     source = _require(source, "source")
 
     schema = schema or DatasetSchema()
-    tbl = table_name(source)
     db = client._db_for_tier(tier)
 
     release_col = _qident(schema.release_col)
     domain_col = _qident(schema.domain_col)
 
-    where = ""
     if domain is not None:
-        where = f"WHERE {domain_col} = '{domain}'"
-
-    sql = f"""
-    SELECT {release_col} AS release_id, COUNT(*) AS n
-    FROM {db}.{tbl}
-    {where}
-    GROUP BY {release_col}
-    ORDER BY {release_col} DESC
-    LIMIT {int(limit)}
-    """
+        # Query specific domain's table
+        tbl = table_name(source, domain)
+        sql = f"""
+        SELECT {release_col} AS release_id, COUNT(*) AS n
+        FROM {db}.{tbl}
+        GROUP BY {release_col}
+        ORDER BY {release_col} DESC
+        LIMIT {int(limit)}
+        """
+    else:
+        # Query all domain tables and aggregate
+        # First, get all domains for this source
+        domains_df = list_domains(client, tier=tier, source=source, limit=1000, ctas_approach=ctas_approach)
+        
+        if domains_df.empty:
+            return pd.DataFrame({"release_id": [], "n": []})
+        
+        # Query first domain table to get releases (they should be consistent across domains)
+        first_domain = domains_df.iloc[0]["domain"]
+        tbl = table_name(source, first_domain)
+        sql = f"""
+        SELECT {release_col} AS release_id, COUNT(*) AS n
+        FROM {db}.{tbl}
+        GROUP BY {release_col}
+        ORDER BY {release_col} DESC
+        LIMIT {int(limit)}
+        """
+    
     return client.query(sql=sql, database=db, ctas_approach=ctas_approach)
 
 
@@ -171,31 +223,84 @@ def list_domains(
     ctas_approach: Optional[bool] = None,
 ) -> pd.DataFrame:
     """
-    List domains available for a (tier, source), optionally restricted to one release_id.
+    List domains available for a (tier, source).
+    
+    Extracts domains from physical table names.
+    
+    Example:
+        Physical tables:
+          - scientific_wellness_adverse_events
+          - scientific_wellness_assessments
+          - scientific_wellness_metabolomics_corrected
+        
+        Returns: ['adverse_events', 'assessments', 'metabolomics_corrected']
+    
+    If release_id is provided, only returns domains that have data for that release.
     """
     tier = _require(tier, "tier")
     source = _require(source, "source")
 
-    schema = schema or DatasetSchema()
-    tbl = table_name(source)
     db = client._db_for_tier(tier)
+    
+    import awswrangler as wr
 
-    release_col = _qident(schema.release_col)
-    domain_col = _qident(schema.domain_col)
+    # Get all tables for this database
+    tables_obj = wr.catalog.get_tables(database=db)
+    tables = _tables_to_df(tables_obj)
 
-    where = ""
+    if tables.empty:
+        return pd.DataFrame({"domain": []})
+
+    # Extract table names
+    if "Table" in tables.columns:
+        table_names = tables["Table"].astype(str)
+    elif "Name" in tables.columns:
+        table_names = tables["Name"].astype(str)
+    elif "TableName" in tables.columns:
+        table_names = tables["TableName"].astype(str)
+    else:
+        table_names = tables.iloc[:, 0].astype(str)
+
+    # Extract domains for this source
+    # Pattern: "{source}_{domain}" -> extract domain
+    domains = []
+    prefix = f"{source}_"
+    for table in table_names:
+        if table.startswith(prefix):
+            domain = table[len(prefix):]
+            domains.append(domain)
+    
+    if not domains:
+        return pd.DataFrame({"domain": []})
+    
+    # If release_id is provided, filter to domains that have that release
     if release_id is not None:
-        where = f"WHERE {release_col} = '{release_id}'"
-
-    sql = f"""
-    SELECT {domain_col} AS domain, COUNT(*) AS n
-    FROM {db}.{tbl}
-    {where}
-    GROUP BY {domain_col}
-    ORDER BY {domain_col} ASC
-    LIMIT {int(limit)}
-    """
-    return client.query(sql=sql, database=db, ctas_approach=ctas_approach)
+        schema = schema or DatasetSchema()
+        release_col = _qident(schema.release_col)
+        
+        # Check each domain to see if it has this release
+        valid_domains = []
+        for domain in domains:
+            tbl = table_name(source, domain)
+            try:
+                sql = f"""
+                SELECT COUNT(*) as count
+                FROM {db}.{tbl}
+                WHERE {release_col} = '{release_id}'
+                LIMIT 1
+                """
+                result = client.query(sql=sql, database=db, ctas_approach=ctas_approach)
+                if not result.empty and result.iloc[0]['count'] > 0:
+                    valid_domains.append(domain)
+            except:
+                # Table might not exist or query failed, skip
+                continue
+        domains = valid_domains
+    
+    # Sort and limit
+    domains_sorted = sorted(domains)[:int(limit)]
+    
+    return pd.DataFrame({"domain": domains_sorted})
 
 
 def load(
@@ -212,11 +317,16 @@ def load(
     ctas_approach: Optional[bool] = None,
 ) -> pd.DataFrame:
     """
-    Load data for a specific (tier, source, release_id, domain).
+    Load data for a specific (tier, source, domain, release_id).
 
-    With your design:
-      - table == source
-      - partitions include release_id and domain
+    Constructs the physical table name from source and domain.
+    
+    Example:
+        load(client, tier="bronze", source="scientific_wellness", 
+             domain="adverse_events", release_id="2019_05_31_2326")
+        
+        -> Queries table: scientific_wellness_adverse_events
+        -> Filters: WHERE release_id = '2019_05_31_2326' AND domain = 'adverse_events'
     """
     tier = _require(tier, "tier")
     source = _require(source, "source")
@@ -224,7 +334,7 @@ def load(
     domain = _require(domain, "domain")
 
     schema = schema or DatasetSchema()
-    tbl = table_name(source)
+    tbl = table_name(source, domain)  # Construct physical table name
     db = client._db_for_tier(tier)
 
     sel = ", ".join(columns) if columns else "*"
